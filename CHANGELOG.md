@@ -1,4 +1,20 @@
 # Heroku Changelog
+## 🪐 Heroku 2.3.0
+
+ - add `.setprefixes`, `.setprefix` now sets only one prefix
+ - add unloading a module by replying to its file
+ - add loading a module from a reply to a post in another chat
+ - add the diff and the Ignore button to the module update notice
+ - add unloading of modules that failed to load
+ - add `aliasload` and `loadaliases` commands to export and import aliases
+ - add `censor_guesses` option to the evaluator to stop hiding possibly sensitive values
+ - add Premium usernames (agent, ai, app, game, gay) for the inline bot
+ - improve inviting the inline bot to chats
+ - fix newlines in rich messages
+ - fix dependency installation on `-h` and `--help`
+ - update herokutl to 2.2.2, fixes crash on accounts with communities
+ - fix commands and hints to match actual behavior, rework ru/en texts
+
 ## 🪐 Heroku 2.2.0
 
  - add rich messages support (rich = True) with the {img} placeholder
