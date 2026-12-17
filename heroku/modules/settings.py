@@ -12,8 +12,14 @@
 
 import contextlib
 import getpass
+import io
+import logging
+
 import herokutl
-from herokutl.tl.types import Message, User
+import orjson
+from herokutl.tl.types import Message, MessageActionTopicCreate, User
+
+logger = logging.getLogger(__name__)
 
 from .. import loader, main, utils, version
 from ..inline.types import InlineCall
@@ -71,20 +77,33 @@ class CoreMod(loader.Module):
             2,
         )
 
-    async def blacklistcommon(self, message: Message):
+    async def blacklistcommon(self, message: Message, cmd: str):
         args = utils.get_args(message)
 
         if len(args) > 2:
-            await utils.answer(message, self.strings["too_many_args"])
-            return
+            await utils.answer(
+                message,
+                self.strings["too_many_args"].format(
+                    prefix=utils.escape_html(self.get_prefix()), cmd=cmd
+                ),
+            )
+            return None
 
         chatid = None
         module = None
 
         if args:
             try:
-                chatid = int(args[0])
+                chatid = herokutl.utils.resolve_id(int(args[0]))[0]
             except ValueError:
+                if len(args) == 2:
+                    await utils.answer(
+                        message,
+                        self.strings["too_many_args"].format(
+                            prefix=utils.escape_html(self.get_prefix()), cmd=cmd
+                        ),
+                    )
+                    return None
                 module = args[0]
 
         if len(args) == 2:
@@ -93,11 +112,24 @@ class CoreMod(loader.Module):
         if chatid is None:
             chatid = utils.get_chat_id(message)
 
-        module = self.allmodules.get_classname(module)
-        return f"{str(chatid)}.{module}" if module else chatid
+        if not module:
+            return chatid, chatid, None
+
+        mod_inst = self.allmodules.lookup(module)
+        if not isinstance(mod_inst, loader.Module):
+            await utils.answer(
+                message, self.strings["mod404"].format(utils.escape_html(module))
+            )
+            return None
+
+        return (
+            f"{chatid}.{mod_inst.__class__.__module__}",
+            chatid,
+            mod_inst.__class__.__name__,
+        )
 
     @loader.command(
-        ru_doc="Информация о Хероку",
+        ru_doc="Информация о Heroku",
         en_doc="Information of Heroku",
         ua_doc="Інформація про Хероку",
         de_doc="Informationen über Heroku",
@@ -154,40 +186,57 @@ class CoreMod(loader.Module):
 
     @loader.command()
     async def blacklist(self, message: Message):
-        chatid = await self.blacklistcommon(message)
-        chatid_str = str(chatid)
+        if not (result := await self.blacklistcommon(message, "blacklist")):
+            return
 
-        if chatid_str.startswith("-100"):
-            chatid = chatid_str[4:]
+        key, chatid, module = result
 
         self._db.set(
             main.__name__,
             "blacklist_chats",
-            self._db.get(main.__name__, "blacklist_chats", []) + [chatid],
+            self._db.get(main.__name__, "blacklist_chats", []) + [key],
         )
 
-        await utils.answer(message, self.strings["blacklisted"].format(chatid))
+        await utils.answer(
+            message,
+            (
+                self.strings["blacklisted_module"].format(module=module, chat=chatid)
+                if module
+                else self.strings["blacklisted"].format(chatid)
+            ),
+        )
 
     @loader.command()
     async def unblacklist(self, message: Message):
-        chatid = await self.blacklistcommon(message)
-        chatid_str = str(chatid)
+        if not (result := await self.blacklistcommon(message, "unblacklist")):
+            return
 
-        if chatid_str.startswith("-100"):
-            chatid = chatid_str[4:]
+        key, chatid, module = result
 
         self._db.set(
             main.__name__,
             "blacklist_chats",
-            list(set(self._db.get(main.__name__, "blacklist_chats", [])) - {chatid}),
+            list(
+                set(self._db.get(main.__name__, "blacklist_chats", []))
+                - {key, str(key)}
+            ),
         )
 
-        await utils.answer(message, self.strings["unblacklisted"].format(chatid))
+        await utils.answer(
+            message,
+            (
+                self.strings["unblacklisted_module"].format(module=module, chat=chatid)
+                if module
+                else self.strings["unblacklisted"].format(chatid)
+            ),
+        )
 
     async def getuser(self, message: Message):
         try:
             return int(utils.get_args(message)[0])
-        except (ValueError, IndexError):
+        except ValueError:
+            return False
+        except IndexError:
             if reply := await message.get_reply_message():
                 return reply.sender_id
 
@@ -197,6 +246,10 @@ class CoreMod(loader.Module):
     async def blacklistuser(self, message: Message):
         if not (user := await self.getuser(message)):
             await utils.answer(message, self.strings["who_to_blacklist"])
+            return
+
+        if user in self._client.dispatcher.security.owner:
+            await utils.answer(message, self.strings["owner_blacklist"])
             return
 
         self._db.set(
@@ -224,26 +277,46 @@ class CoreMod(loader.Module):
             self.strings["user_unblacklisted"].format(user),
         )
 
-    @loader.command()
-    async def setprefix(self, message: Message):
-        """<prefix ...> [@owner] or --user <ID> <prefix ...> — Set personal prefixes."""
-        args = utils.get_args(message)
-        if not isinstance(args, list):
-            return await utils.answer(message, self.strings["what_prefix"])
-        target = getattr(message, "sender_id", None) or self.tg_id
+    async def _prefix_target(self, message: Message, args: list):
         if "--user" in args:
             index = args.index("--user")
             if index + 1 >= len(args):
-                return await utils.answer(message, self.strings["what_prefix"])
+                return None
             target = args[index + 1]
-            del args[index:index + 2]
-        elif len(args) > 1 and (
-            (args[-1].startswith("@") and len(args[-1]) > 1)
-            or (args[-1].isdigit() and len(args[-1]) >= 5)
+            del args[index : index + 2]
+            return target
+
+        if (
+            (reply := await message.get_reply_message())
+            and reply.sender_id in self._client.dispatcher.security.all_users
+            and not isinstance(reply.action, MessageActionTopicCreate)
         ):
-            target = args.pop()
-        if not args:
+            return reply.sender_id
+
+        return getattr(message, "sender_id", None) or self.tg_id
+
+    @loader.command()
+    async def setprefix(self, message: Message):
+        args = utils.get_args(message)
+        if not isinstance(args, list):
             return await utils.answer(message, self.strings["what_prefix"])
+        explicit = args.pop() if len(args) == 2 and "--user" not in args else None
+        target = explicit or await self._prefix_target(message, args)
+        if target is None or len(args) != 1:
+            return await utils.answer(message, self.strings["what_prefix"])
+        await self._apply_prefixes(message, args, target)
+
+    @loader.command()
+    async def setprefixes(self, message: Message):
+        args = utils.get_args(message)
+        if not isinstance(args, list):
+            return await utils.answer(message, self.strings["what_prefixes"])
+        target = await self._prefix_target(message, args)
+        if target is None or not args:
+            return await utils.answer(message, self.strings["what_prefixes"])
+        await self._apply_prefixes(message, args, target)
+
+    async def _apply_prefixes(self, message: Message, args: list, target):
         if any(
             not p or p == "s" or any(c.isspace() for c in p)
             or (len(p) != 1 and not self.config.get("allow_nonstandart_prefixes"))
@@ -255,7 +328,12 @@ class CoreMod(loader.Module):
         try:
             entity = await self.client.get_entity(target)
         except Exception:
-            return await utils.answer(message, self.strings["invalid_id_or_username"])
+            return await utils.answer(
+                message,
+                self.strings["invalid_id_or_username"].format(
+                    utils.escape_html(str(target))
+                ),
+            )
         if not isinstance(entity, User):
             return await utils.answer(message, self.strings["not_a_user"].format(target))
         oldprefixes = utils.user_prefixes(
@@ -277,18 +355,35 @@ class CoreMod(loader.Module):
         await utils.answer(
             message,
             self.strings[
-                "prefix_set" if entity.id == self.tg_id else "entity_prefix_set"
+                ("prefixes_set" if len(oldprefixes) > 1 else "prefix_set")
+                if entity.id == self.tg_id
+                else (
+                    "entity_prefixes_set"
+                    if len(oldprefixes) > 1
+                    else "entity_prefix_set"
+                )
             ].format(
                 "<tg-emoji emoji-id=5197474765387864959>👍</tg-emoji>",
                 entity_name=utils.escape_html(entity.first_name),
                 entity_id=entity.id,
-                newprefix=utils.escape_html(utils.format_prefixes(prefixes)),
+                newprefix=utils.escape_html(
+                    self.get_prefix(getattr(message, "sender_id", None))
+                ),
                 oldprefix=utils.escape_html(" ".join(oldprefixes)),
             ),
         )
 
     @loader.command()
     async def aliases(self, message: Message):
+        if not self.allmodules.aliases:
+            await utils.answer(
+                message,
+                self.strings["no_aliases"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                ),
+            )
+            return
+
         await utils.answer(
             message,
             self.strings["aliases"]
@@ -302,12 +397,88 @@ class CoreMod(loader.Module):
             + "</blockquote>",
         )
 
+    @loader.command(alias="la")
+    async def loadaliases(self, message: Message):
+        """Load aliases from file. Send a file with the command or reply to a file."""
+        msg = message if message.file else (await message.get_reply_message())
+        if not msg or not msg.file:
+            await message.edit(self.strings["no_file"])
+            return
+
+        try:
+            data = orjson.loads(await msg.download_media(bytes))
+        except Exception:
+            await message.edit(self.strings["load_failed"])
+            logger.exception("Failed to load aliases from file")
+            return
+
+        if not isinstance(data, list) or not all(
+            isinstance(item, dict) and "alias" in item and "command" in item
+            for item in data
+        ):
+            await message.edit(self.strings["load_failed"])
+            logger.error("Invalid aliases format")
+            return
+
+        loaded = []
+        for item in data:
+            alias = item["alias"]
+            cmd_str = item["command"]
+            parts = cmd_str.split(maxsplit=1)
+            cmd = parts[0]
+            rest = parts[1] if len(parts) > 1 else None
+            if self.allmodules.add_alias(alias, cmd, rest):
+                self.set(
+                    "aliases",
+                    {
+                        **self.get("aliases", {}),
+                        alias: f"{cmd} {rest}" if rest else cmd,
+                    },
+                )
+                loaded.append(alias)
+            else:
+                logger.error("Failed to load alias %s", alias)
+
+        await utils.answer(
+            message,
+            self.strings["aliases_list"].format(
+                "\n".join(f"{alias}" for alias in loaded)
+            ),
+            reply_to=getattr(message, "reply_to_msg_id", None),
+        )
+
+    @loader.command(alias="al")
+    async def aliasload(self, message: Message):
+        """Send aliases via file"""
+        aliases = list(self.allmodules.aliases.items())
+        if not aliases:
+            await message.edit(
+                self.strings["no_aliases"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                )
+            )
+            return
+
+        file = io.BytesIO(
+            orjson.dumps([{"alias": alias, "command": cmd} for alias, cmd in aliases])
+        )
+        file.name = "aliases.json"
+        await utils.answer(
+            message,
+            self.strings["aliases_file"].format(prefix=self.get_prefix()),
+            file=file,
+            reply_to=getattr(message, "reply_to_msg_id", None),
+        )
+
     @loader.command()
     async def addalias(self, message: Message):
 
         args_raw = utils.get_args_raw(message)
+        alias_args = self.strings["alias_args"].format(
+            prefix=utils.escape_html(self.get_prefix())
+        )
         if not args_raw:
-            await utils.answer(message, self.strings["alias_args"])
+            await utils.answer(message, alias_args)
             return
 
         import keyword
@@ -371,7 +542,7 @@ class CoreMod(loader.Module):
             if line_idx == 0:
                 parsed = parse_alias_line(line)
                 if not parsed:
-                    await utils.answer(message, self.strings["alias_args"])
+                    await utils.answer(message, alias_args)
                     return
                 aliases, command = parsed
                 command_parts = command.split(maxsplit=1)
@@ -399,7 +570,7 @@ class CoreMod(loader.Module):
                         alias_lines[-1] = (aliases, cmd, new_rest)
 
         if not alias_lines:
-            await utils.answer(message, self.strings["alias_args"])
+            await utils.answer(message, alias_args)
             return
 
         added_lines = []
@@ -482,7 +653,12 @@ class CoreMod(loader.Module):
         args_raw = utils.get_args_raw(message)
 
         if not args_raw:
-            await utils.answer(message, self.strings["delalias_args"])
+            await utils.answer(
+                message,
+                self.strings["delalias_args"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                ),
+            )
             return
 
         if args_raw.strip() in {"-c", "--clear"}:
@@ -501,7 +677,12 @@ class CoreMod(loader.Module):
                     seen_aliases.add(alias)
 
         if not aliases:
-            await utils.answer(message, self.strings["delalias_args"])
+            await utils.answer(
+                message,
+                self.strings["delalias_args"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                ),
+            )
             return
 
         current = self.get("aliases", {})
@@ -573,14 +754,48 @@ class CoreMod(loader.Module):
     async def togglecmdcmd(self, message: Message):
         """Toggle disable specific command of a module: togglecmd <module> <command> or togglecmd <command>"""
         args = utils.get_args(message)
-        if not args:
-            await utils.answer(message, self.strings["wrong_usage_tcc"])
+        if not args or len(args) > 2:
+            await utils.answer(
+                message,
+                self.strings["wrong_usage_tcc"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                ),
+            )
+            return
 
-        if args and len(args) >= 2:
+        if len(args) == 2:
             mod_arg, cmd = args[0], args[1]
             mod_inst = self.allmodules.lookup(mod_arg)
-            if not mod_inst:
-                await utils.answer(message, self.strings["mod404"].format(mod_arg))
+        else:
+            mod_arg = cmd = args[0]
+            handler = self.allmodules.commands.get(cmd.lower())
+            mod_inst = getattr(handler, "__self__", None)
+            if mod_inst is None:
+                disabled = self._db.get(main.__name__, "disabled_commands", {})
+                owner = next(
+                    (
+                        name
+                        for name, cmds in disabled.items()
+                        if cmd.lower() in (c.lower() for c in cmds)
+                    ),
+                    None,
+                )
+                mod_inst = next(
+                    (
+                        m
+                        for m in self.allmodules.modules
+                        if m.__class__.__name__ == owner
+                    ),
+                    None,
+                )
+            if mod_inst is None:
+                await utils.answer(message, self.strings["cmd404"])
+                return
+        if not isinstance(mod_inst, loader.Module):
+            await utils.answer(
+                message, self.strings["mod404"].format(utils.escape_html(mod_arg))
+            )
+            return
 
         module_key = mod_inst.__class__.__name__
 
@@ -589,6 +804,7 @@ class CoreMod(loader.Module):
 
         if cmd.lower() not in [c.lower() for c in mod_inst.heroku_commands.keys()]:
             await utils.answer(message, self.strings["cmd404"])
+            return
 
         if any(c.lower() == cmd.lower() for c in current):
             current = [c for c in current if c.lower() != cmd.lower()]
@@ -604,7 +820,8 @@ class CoreMod(loader.Module):
                 pass
 
             await utils.answer(
-                message, self.strings["cmd_enabled"].format(cmd, module_key)
+                message,
+                self.strings["cmd_enabled"].format(utils.escape_html(cmd), module_key),
             )
         else:
             current.append(cmd)
@@ -616,12 +833,16 @@ class CoreMod(loader.Module):
             except Exception:
                 pass
 
+            aliases_off = False
             for alias, target in list(self.allmodules.aliases.items()):
                 if target.split()[0].lower() == cmd.lower():
                     self.allmodules.aliases.pop(alias, None)
+                    aliases_off = True
 
             await utils.answer(
-                message, self.strings["cmd_disabled"].format(cmd, module_key)
+                message,
+                self.strings["cmd_disabled"].format(utils.escape_html(cmd), module_key)
+                + (self.strings["aliases_disabled"] if aliases_off else ""),
             )
 
     @loader.command()
@@ -629,15 +850,28 @@ class CoreMod(loader.Module):
         """Toggle disable entire module: togglemod <module>"""
         args = utils.get_args(message)
         if not args:
-            await utils.answer(message, self.strings["wrong_usage_tmc"])
+            await utils.answer(
+                message,
+                self.strings["wrong_usage_tmc"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                ),
+            )
+            return
 
         mod_arg = args[0]
         mod_inst = self.allmodules.lookup(mod_arg)
-        if not mod_inst:
-            await utils.answer(message, self.strings["mod404"].format(mod_arg))
+        if not isinstance(mod_inst, loader.Module):
+            await utils.answer(
+                message, self.strings["mod404"].format(utils.escape_html(mod_arg))
+            )
+            return
 
         module_key = mod_inst.__class__.__name__
         disabled = self._db.get(main.__name__, "disabled_modules", [])
+
+        if mod_inst is self and module_key not in disabled:
+            await utils.answer(message, self.strings["cant_disable_settings"])
+            return
 
         if module_key in disabled:
             disabled = [m for m in disabled if m != module_key]
@@ -653,6 +887,7 @@ class CoreMod(loader.Module):
         else:
             disabled += [module_key]
             self._db.set(main.__name__, "disabled_modules", disabled)
+            aliases_before = len(self.allmodules.aliases)
             try:
                 self.allmodules.unregister_commands(mod_inst, "disable")
                 self.allmodules.unregister_watchers(mod_inst, "disable")
@@ -660,14 +895,27 @@ class CoreMod(loader.Module):
                 self.allmodules.unregister_inline_stuff(mod_inst, "disable")
             except Exception:
                 pass
-            await utils.answer(message, self.strings["mod_disabled"].format(module_key))
+            await utils.answer(
+                message,
+                self.strings["mod_disabled"].format(module_key)
+                + (
+                    self.strings["aliases_disabled"]
+                    if len(self.allmodules.aliases) < aliases_before
+                    else ""
+                ),
+            )
 
     @loader.command()
     async def clearmodule(self, message: Message):
         """Clear all DB entries for module: clearmodule <module>"""
         args = utils.get_args(message)
         if not args:
-            return await utils.answer(message, self.strings["wrong_usage_cmc"])
+            return await utils.answer(
+                message,
+                self.strings["wrong_usage_cmc"].format(
+                    prefix=utils.escape_html(self.get_prefix())
+                ),
+            )
 
         mod_arg = args[0]
         mod_inst = self.allmodules.lookup(mod_arg)
@@ -676,23 +924,32 @@ class CoreMod(loader.Module):
         else:
             module_key = mod_arg
 
+        cleared = False
         if module_key in self._db:
             try:
                 del self._db[module_key]
                 self._db.save()
+                cleared = True
             except Exception:
                 pass
 
         disabled_commands = self._db.get(main.__name__, "disabled_commands", {})
-        disabled_commands.pop(module_key, None)
+        if disabled_commands.pop(module_key, None) is not None:
+            cleared = True
         self._db.set(main.__name__, "disabled_commands", disabled_commands)
 
         disabled_modules = self._db.get(main.__name__, "disabled_modules", [])
         if module_key in disabled_modules:
             disabled_modules = [m for m in disabled_modules if m != module_key]
             self._db.set(main.__name__, "disabled_modules", disabled_modules)
+            cleared = True
 
-        await utils.answer(message, self.strings["cmc_done"].format(mod_arg))
+        await utils.answer(
+            message,
+            self.strings["cmc_done" if cleared else "cmc_nothing"].format(
+                utils.escape_html(mod_arg)
+            ),
+        )
 
     async def installationcmd(self, message: Message):
         """| Guide of installation"""
@@ -700,7 +957,7 @@ class CoreMod(loader.Module):
         args = utils.get_args_raw(message)
 
         if (
-            not args or args not in {"-vds", "-wsl", "-ul", "-jh", "-hh", "-lh", "-uni"}
+            not args or args not in {"-vds", "-wsl", "-ul", "-hh", "-uni"}
         ) and not (
             await self.inline.form(
                 self.strings["choose_installation"],
